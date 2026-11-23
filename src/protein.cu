@@ -621,6 +621,7 @@ void protein_sweep_io(ProteinSweep *sw, const char *path, int *completed,
     protein_io(spaces, sizeof(spaces), fp, load);
     assert(memcmp(spaces, sw->space->spaces, sizeof(spaces)) == 0
         && "sweep state does not match the [sweep.*] config");
+    protein_io(&sw->rng_seed, sizeof(sw->rng_seed), fp, load);
     protein_io(&sw->succ_n, sizeof(int), fp, load);
     protein_io(&sw->fail_n, sizeof(int), fp, load);
     protein_io(&sw->n_top, sizeof(int), fp, load);
