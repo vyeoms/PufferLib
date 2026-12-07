@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -433,24 +434,17 @@ static float gp_train(GaussianProcess *gp, float *opt_m, float *opt_v,
 }
 
 // Candidate sampling (score / argmax run on host after GP predict)
-__global__ void protein_k_init_rng(curandStatePhilox4_32_10_t *states, int n,
-        unsigned long long seed) {
-    int i = blockIdx.x * BLOCK_SIZE + threadIdx.x;
-    if (i < n) {
-        curand_init(seed, i, 0, &states[i]);
-    }
-}
-
 __global__ void protein_k_sample(float *__restrict__ candidates,
         const float *__restrict__ centers, const float *__restrict__ scales,
-        curandStatePhilox4_32_10_t *__restrict__ rng, int n_candidates,
+        unsigned long long seed, int suggestion_idx, int n_candidates,
         int n_centers, int dim, float global_scale, int cost_dim,
         float fixed_cost) {
     int i = blockIdx.x * BLOCK_SIZE + threadIdx.x;
     if (i >= n_candidates) {
         return;
     }
-    curandStatePhilox4_32_10_t state = rng[i];
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, i, suggestion_idx * (dim + 1), &state);
     int center = ((int)(curand_uniform(&state) * n_centers)) % n_centers;
     for (int d = 0; d < dim; d++) {
         float s = scales[d] * global_scale;
@@ -462,7 +456,6 @@ __global__ void protein_k_sample(float *__restrict__ candidates,
     if (cost_dim >= 0 && !isnan(fixed_cost)) {
         candidates[i * dim + cost_dim] = fixed_cost;
     }
-    rng[i] = state;
 }
 
 typedef struct {
@@ -505,7 +498,6 @@ typedef struct {
     float min_score, max_score, log_c_min, log_c_max;
     int acq_cap;
     float *d_scales, *d_candidates, *d_pred_y, *d_pred_c;
-    curandStatePhilox4_32_10_t *d_rng;
     float cm_A, cm_B, cm_max_score, cm_upper;
     int cm_min_samples, cm_fitted;
     float *clf_w, clf_bias;
@@ -516,6 +508,7 @@ typedef struct {
     curandGenerator_t sobol;
     cudaStream_t stream;
     int suggestion_idx;
+    unsigned int rand_state;
     float upper_cost_threshold;
     float ratio_pool[PROTEIN_NUM_COST_RATIOS];
     int pool_remaining;
@@ -539,6 +532,7 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
     sw->cm_fitted = sw->clf_fitted = sw->pool_remaining = 0;
     sw->opt_t_score = sw->opt_t_cost = 0;
     sw->upper_cost_threshold = -FLT_MAX;
+    sw->rand_state = sw->rng_seed;
     sw->cm_min_samples = 30;
     sw->min_score = FLT_MAX;
     sw->max_score = -FLT_MAX;
@@ -575,10 +569,7 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
     cudaMalloc(&sw->d_candidates, acq_cap * dim * sizeof(float));
     cudaMalloc(&sw->d_pred_y, 2 * acq_cap * sizeof(float));
     sw->d_pred_c = sw->d_pred_y + acq_cap;
-    cudaMalloc(&sw->d_rng, acq_cap * sizeof(curandStatePhilox4_32_10_t));
     cudaMalloc(&sw->d_centers, max_centers * dim * sizeof(float));
-    protein_k_init_rng<<<(acq_cap + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(
-        sw->d_rng, acq_cap, sw->rng_seed);
 
     sw->clf_w = (float *)calloc(dim, sizeof(float));
     gp_init(&sw->gp_score, dim, sw->gp_max_obs, acq_cap, 0.01f);
@@ -588,7 +579,6 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
 
     curandCreateGeneratorHost(&sw->sobol, CURAND_RNG_QUASI_SCRAMBLED_SOBOL32);
     curandSetQuasiRandomGeneratorDimensions(sw->sobol, dim);
-    curandSetGeneratorOffset(sw->sobol, sw->rng_seed);
 
     sw->gp_train_params = (float *)malloc(sw->gp_max_obs * (dim + 2) * sizeof(float));
     sw->gp_train_y = sw->gp_train_params + sw->gp_max_obs * dim;
@@ -606,6 +596,57 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
     sw->kd_keep = (int *)malloc(kd_cap * sizeof(int));
     cudaStreamCreate(&sw->stream);
     return sw;
+}
+
+static void protein_io(void *p, size_t bytes, FILE *fp, int load) {
+    size_t n = load ? fread(p, 1, bytes, fp) : fwrite(p, 1, bytes, fp);
+    assert(n == bytes && "sweep state read/write failed");
+}
+
+// Save (load=0) or restore (load=1) the sweep and the caller's completed-run
+// count. Not stored: the GP posterior (refit every suggest) and Sobol/Philox
+// state (indexed by suggestion_idx).
+void protein_sweep_io(ProteinSweep *sw, const char *path, int *completed,
+        int load) {
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(load ? path : tmp, load ? "rb" : "wb");
+    assert(fp && "failed to open sweep state");
+    protein_io(completed, sizeof(int), fp, load);
+    int dim = sw->dim;
+    protein_io(&dim, sizeof(dim), fp, load);
+    assert(dim == sw->dim && "sweep state does not match the [sweep.*] config");
+    Space spaces[dim];
+    memcpy(spaces, sw->space->spaces, sizeof(spaces));
+    protein_io(spaces, sizeof(spaces), fp, load);
+    assert(memcmp(spaces, sw->space->spaces, sizeof(spaces)) == 0
+        && "sweep state does not match the [sweep.*] config");
+    protein_io(&sw->succ_n, sizeof(int), fp, load);
+    protein_io(&sw->fail_n, sizeof(int), fp, load);
+    protein_io(&sw->n_top, sizeof(int), fp, load);
+    protein_io(sw->succ_params, sw->succ_n * dim * sizeof(float), fp, load);
+    protein_io(sw->succ_scores, sw->succ_n * sizeof(float), fp, load);
+    protein_io(sw->succ_costs, sw->succ_n * sizeof(float), fp, load);
+    protein_io(sw->fail_params, sw->fail_n * dim * sizeof(float), fp, load);
+    protein_io(sw->fail_scores, sw->fail_n * sizeof(float), fp, load);
+    protein_io(sw->fail_costs, sw->fail_n * sizeof(float), fp, load);
+    protein_io(sw->top_idx, sw->n_top * sizeof(int), fp, load);
+    protein_io(&sw->suggestion_idx, sizeof(int), fp, load);
+    protein_io(&sw->rand_state, sizeof(unsigned int), fp, load);
+    protein_io(&sw->upper_cost_threshold, sizeof(float), fp, load);
+    protein_io(sw->ratio_pool, sizeof(sw->ratio_pool), fp, load);
+    protein_io(&sw->pool_remaining, sizeof(int), fp, load);
+    protein_io(sw->opt_m, 6 * sw->n_opt * sizeof(float), fp, load);
+    protein_io(&sw->opt_t_score, sizeof(int), fp, load);
+    protein_io(&sw->opt_t_cost, sizeof(int), fp, load);
+    for (int i = 0; i < 2; i++) {
+        GaussianProcess *gp = i ? &sw->gp_cost : &sw->gp_score;
+        protein_io(gp->kernel->raw_params, gp->kernel->n_params * sizeof(float), fp, load);
+        protein_io(&gp->raw_noise, sizeof(float), fp, load);
+        protein_io(&gp->mean, sizeof(float), fp, load);
+    }
+    fclose(fp);
+    assert((load || rename(tmp, path) == 0) && "failed to publish sweep state");
 }
 
 static float logit_transform(float value) {
@@ -691,15 +732,16 @@ int protein_sweep_should_stop(const ProteinSweep *sw, float score, float cost) {
     return score < threshold;
 }
 
-static float noise01(void) {
-    float u1 = (rand() + 1.0f) / ((float)RAND_MAX + 1.0f);
-    float u2 = (rand() + 1.0f) / ((float)RAND_MAX + 1.0f);
+static float noise01(unsigned int *rng) {
+    float u1 = (rand_r(rng) + 1.0f) / ((float)RAND_MAX + 1.0f);
+    float u2 = (rand_r(rng) + 1.0f) / ((float)RAND_MAX + 1.0f);
     return 0.1f * sqrtf(-2.0f * logf(u1)) * cosf(2.0f * (float)M_PI * u2);
 }
 
 static void sobol_fallback(ProteinSweep *sw, float *out, int is_fixed_cost,
         float fixed_cost_norm) {
     int dim = sw->dim, cost_dim = sw->cost_dim;
+    curandSetGeneratorOffset(sw->sobol, sw->rng_seed + sw->suggestion_idx - 1);
     curandGenerateUniform(sw->sobol, out, dim);
     for (int d = 0; d < dim; d++) {
         out[d] = 2.0f * out[d] - 1.0f;
@@ -711,7 +753,7 @@ static void sobol_fallback(ProteinSweep *sw, float *out, int is_fixed_cost,
         out[cost_dim] = fixed_cost_norm;
     } else {
         out[cost_dim] = fmaxf(-1.0f,
-            fminf(1.0f, sw->cost_random_suggestion + noise01()));
+            fminf(1.0f, sw->cost_random_suggestion + noise01(&sw->rand_state)));
     }
 }
 
@@ -900,7 +942,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
         int older_size = n_kept - recent_size;
         int num_sample = sw->gp_max_obs - recent_size;
         for (int i = 0; i < num_sample; i++) {
-            int j = i + rand() % (older_size - i);
+            int j = i + rand_r(&sw->rand_state) % (older_size - i);
             int tmp = sw->kept_buf[i];
             sw->kept_buf[i] = sw->kept_buf[j];
             sw->kept_buf[j] = tmp;
@@ -1128,7 +1170,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
     if (!is_fixed_cost) {
         if (sw->pool_remaining <= 0) {
             for (int i = PROTEIN_NUM_COST_RATIOS - 1; i > 0; i--) {
-                int j = rand() % (i + 1);
+                int j = rand_r(&sw->rand_state) % (i + 1);
                 float tmp = sw->ratio_pool[i];
                 sw->ratio_pool[i] = sw->ratio_pool[j];
                 sw->ratio_pool[j] = tmp;
@@ -1136,7 +1178,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
             sw->pool_remaining = PROTEIN_NUM_COST_RATIOS;
         }
         float ratio = sw->ratio_pool[--sw->pool_remaining];
-        ratio = fmaxf(0.0f, fminf(1.0f, ratio + noise01()));
+        ratio = fmaxf(0.0f, fminf(1.0f, ratio + noise01(&sw->rand_state)));
         target_cost = (1.0f + sw->expansion_rate) * ratio;
     }
 
@@ -1148,8 +1190,8 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
     cudaMemcpyAsync(sw->d_centers, sw->centers_buf, n_centers * dim * sizeof(float),
         cudaMemcpyHostToDevice, sw->stream);
     protein_k_sample<<<(n_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, sw->stream>>>(
-        sw->d_candidates, sw->d_centers, sw->d_scales, sw->d_rng, n_total,
-        n_centers, dim, sw->global_search_scale,
+        sw->d_candidates, sw->d_centers, sw->d_scales, sw->rng_seed, sw->suggestion_idx,
+        n_total, n_centers, dim, sw->global_search_scale,
         cost_dim, is_fixed_cost ? fixed_cost_norm : NAN);
 
     cudaMemcpyAsync(sw->h_cands, sw->d_candidates, n_total * dim * sizeof(float),

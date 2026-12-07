@@ -2694,6 +2694,21 @@ void run_sweep(Ini* ini, const char* exe_path) {
     int next_run_id = 0;
     int completed = 0;
     int active = 0;
+    const char* resume = puf_ini_get_str(ini, "sweep", "resume");
+    char state_path[4096];
+    snprintf(state_path, sizeof(state_path), "%s", resume);
+    if (strcmp(resume, "None") == 0) {
+        char dir[2048];
+        snprintf(dir, sizeof(dir), "%s/%s", puf_ini_get_str(ini, "base", "log_dir"),
+            puf_ini_get_str(ini, "base", "env_name"));
+        mkdir_p(dir);
+        snprintf(state_path, sizeof(state_path), "%s/sweep_%ld.state",
+            dir, (long)(1000.0 * wall_clock()));
+    } else {
+        protein_sweep_io(protein, state_path, &completed, 1);
+        next_run_id = protein->suggestion_idx + 1;
+    }
+    printf("sweep state=%s completed=%d\n", state_path, completed);
     // Free-list: slot i owns GPUs [i*train_gpus, (i+1)*train_gpus). Refill as
     // soon as any trial exits (waitpid -1), so finished GPUs are never idle
     // while more runs remain.
@@ -2827,6 +2842,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
                 job->run);
             protein_sweep_observe(protein, job->sample, NAN, max_cost, 1);
             assert(++failed_workers <= 1000 && "too many failed sweep workers");
+            protein_sweep_io(protein, state_path, &completed, 0);
             continue;
         }
         // points[]: learning-curve downsample, or 1 final score (e.g. selfplay).
@@ -2838,6 +2854,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
             job->run, job->result.score, job->result.cost, job->result.steps,
             job->random, job->gp_obs, job->pareto);
         completed++;
+        protein_sweep_io(protein, state_path, &completed, 0);
     }
 }
 
